@@ -1,6 +1,7 @@
 {
   "name": "blogcore",
   "compatibility_date": "2026-11-26",
+  "previews": {},
   "assets": {
     "directory": "./dist",
     "not_found_handling": "single-page-application"

@@ -156,41 +156,136 @@ function renderHome() {
   });
 }
 
-async function renderAuthor(username) {
-  setPage("Author - BlogCore", `<main><p class="muted">Loading author...</p></main>`);
-  try {
-    const author = await getJson(`/api/authors/${encodeURIComponent(username)}/`);
-    const initialPosts = await getJson(`/api/authors/${encodeURIComponent(username)}/posts/`).catch(() => ({
-      results: [],
-      next: null,
-    }));
-    addRecentSearch(author.public_username || username);
-    let posts = initialPosts.results || [];
-    let next = initialPosts.next;
-    const renderPosts = () => {
-      const label = `${String(posts.length).padStart(2, "0")} ${posts.length === 1 ? "article" : "articles"}`;
-      return `<section><div class="posts-heading"><h2>Posts</h2><span class="username">[ ${label} ]</span></div>${posts.length ? `<ul class="post-list">${posts.map((post) => `<li><a href="${appUrl(`/authors/${encodeURIComponent(username)}/${encodeURIComponent(post.unique_name)}`)}"><span class="post-date">${escapeHtml(formatDate(post.created_at))}</span><h3>${escapeHtml(post.title)}</h3><p>${escapeHtml(post.content_preview)}</p></a></li>`).join("")}</ul>` : '<p class="muted">Content not found.</p>'}${next ? '<button class="load-more" id="load-more" type="button">Load more +</button>' : ""}</section>`;
-    };
-    const authorTitle = author.title || author.fullname;
-    setPage(`${author.fullname || username} - BlogCore`, `<main><section><div class="profile">${authorAvatar(author)}<div><span class="section-label">Profile</span><div class="username">/${escapeHtml(author.public_username || username)}</div><div class="profile-name">${escapeHtml(author.fullname)}</div></div></div><h1>${escapeHtml(authorTitle)}</h1><p class="lede">${escapeHtml(author.short_description || author.subtitle || "")}</p>${socialLinks(author.social_networks)}${author.subtitle ? `<p class="username">${escapeHtml(author.subtitle)}</p>` : ""}</section><hr class="divider" /><div id="posts">${renderPosts()}</div></main>`);
-    document.querySelector("#posts").addEventListener("click", async (event) => {
-      const button = event.target.closest("#load-more");
-      if (!button || !next) return;
-      button.disabled = true;
-      button.textContent = "Loading...";
-      try {
-        const pageUrl = new URL(next, API_ORIGIN);
-        const page = pageUrl.searchParams.get("page");
-        const result = await getJson(`/api/authors/${encodeURIComponent(username)}/posts/${page ? `?page=${encodeURIComponent(page)}` : ""}`);
-        posts = [...posts, ...(result.results || [])];
-        next = result.next;
-        document.querySelector("#posts").innerHTML = renderPosts();
-      } catch {
-        button.textContent = "Try again";
-        button.disabled = false;
+const profileViews = { posts: "Posts", certificates: "Certificates" };
+let activeProfile;
+
+function institutionImageUrl(value) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value.trim())) return "";
+  try { return new URL(value).href; } catch { return ""; }
+}
+
+function renderCertificate(certificate) {
+  const { title, institution, institution_image, study_level, description, link } = certificate;
+  const credentialUrl = typeof link === "string" && /^https?:\/\//i.test(link) ? link : "";
+  const imageUrl = institutionImageUrl(institution_image);
+  return `<li class="certificate">
+    <span class="certificate-institution-mark" aria-hidden="true"><span>${escapeHtml(initials(institution))}</span>${imageUrl ? `<img class="certificate-institution-image" src="${escapeAttribute(imageUrl)}" alt="" width="48" height="48" hidden />` : ""}</span>
+    <div><h3>${escapeHtml(title)}</h3>
+      <p class="muted">${[institution, study_level].filter(Boolean).map(escapeHtml).join(" · ")}</p>
+      ${description ? `<p class="certificate-description">${escapeHtml(description)}</p>` : ""}
+      ${credentialUrl ? `<a href="${escapeAttribute(credentialUrl)}" target="_blank" rel="noopener noreferrer">View certificate <span class="sr-only">for ${escapeHtml(title)}</span></a>` : ""}
+    </div>
+  </li>`;
+}
+
+function createProfileView(section, authorPath, apiPath) {
+  const nav = section.querySelector("nav");
+  let currentView;
+
+  function show(view) {
+    if (currentView === view) return;
+    currentView = view;
+    for (const link of nav.querySelectorAll("a")) {
+      if (link.dataset.view === view) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+
+    const label = profileViews[view];
+    const panel = document.createElement("section");
+    panel.setAttribute("aria-label", label);
+    section.querySelector(".profile-panel").replaceChildren(panel);
+    const endpoint = `${apiPath}${view}/`;
+    let items = [];
+    let next;
+
+    function renderResults() {
+      if (!items.length) {
+        panel.innerHTML = `<p class="muted" role="status">${view === "certificates" ? "No certificates yet." : "Content not found."}</p>`;
+        return;
       }
+      const list = view === "certificates" ? items.map(renderCertificate) : items.map((post) => `<li><a href="${appUrl(`${authorPath}/${encodeURIComponent(post.unique_name)}`)}"><span class="post-date">${escapeHtml(formatDate(post.created_at))}</span><h3>${escapeHtml(post.title)}</h3><p>${escapeHtml(post.content_preview)}</p></a></li>`);
+      const count = view === "posts" ? `<p class="username profile-count">[ ${String(items.length).padStart(2, "0")} ${items.length === 1 ? "article" : "articles"} ]</p>` : "";
+      panel.innerHTML = `${count}<ul class="${view === "posts" ? "post-list" : "certificate-list"}">${list.join("")}</ul>${next ? '<button class="load-more" data-load-view type="button">Load more +</button>' : ""}`;
+    }
+
+    async function load(button) {
+      const more = Boolean(next);
+      if (button) {
+        button.disabled = true;
+        button.textContent = "Loading...";
+      } else {
+        panel.innerHTML = `<p class="muted" role="status">Loading ${label.toLowerCase()}...</p>`;
+      }
+      try {
+        const page = more ? new URL(next, API_ORIGIN).searchParams.get("page") : null;
+        if (more && !page) throw new Error("invalid_page");
+        const result = await getJson(`${endpoint}${page ? `?page=${encodeURIComponent(page)}` : ""}`);
+        if (!panel.isConnected) return;
+        items = [...items, ...(result.results || [])];
+        next = result.next;
+        renderResults();
+      } catch {
+        if (!panel.isConnected) return;
+        if (more) {
+          button.textContent = "Try again";
+          button.disabled = false;
+        } else {
+          panel.innerHTML = `<p class="muted" role="status">Could not load ${label.toLowerCase()}.</p><button class="load-more" data-load-view type="button">Try again</button>`;
+        }
+      }
+    }
+
+    if (view === "certificates") {
+      // Keep the initials in place until the logo is available. Image load does not bubble.
+      panel.addEventListener("load", ({ target }) => {
+        if (!target.matches(".certificate-institution-image")) return;
+        target.previousElementSibling.hidden = true;
+        target.hidden = false;
+      }, true);
+    }
+
+    panel.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-load-view]");
+      if (button && !button.disabled) load(button);
     });
+    load();
+  }
+
+  nav.addEventListener("click", (event) => {
+    const link = event.target.closest("a[data-view]");
+    if (!link) return;
+    event.stopPropagation();
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (link.href !== window.location.href) navigate(`${authorPath}${link.search}`);
+  });
+  return show;
+}
+
+async function renderAuthor(username, view) {
+  const cached = activeProfile;
+  if (cached?.username === username && cached.section.isConnected) {
+    cached.show(view);
+    return;
+  }
+
+  setPage("Author - BlogCore", `<main id="loading-author"><p class="muted">Loading author...</p></main>`);
+  const loading = document.querySelector("#loading-author");
+  const authorPath = `/authors/${encodeURIComponent(username)}`;
+  const apiPath = `/api${authorPath}/`;
+  try {
+    const author = await getJson(apiPath);
+    if (!loading.isConnected) return;
+    addRecentSearch(author.public_username || username);
+    const authorTitle = author.title || author.fullname;
+    const tabs = Object.entries(profileViews).map(([value, label]) => `<a data-view="${value}" href="${appUrl(`${authorPath}?view=${value}`)}">${label}</a>`).join("");
+    setPage(`${author.fullname || username} - BlogCore`, `<main><section><div class="profile">${authorAvatar(author)}<div><span class="section-label">Profile</span><div class="username">/${escapeHtml(author.public_username || username)}</div><div class="profile-name">${escapeHtml(author.fullname)}</div></div></div><h1>${escapeHtml(authorTitle)}</h1><p class="lede">${escapeHtml(author.short_description || author.subtitle || "")}</p>${socialLinks(author.social_networks)}${author.subtitle ? `<p class="username">${escapeHtml(author.subtitle)}</p>` : ""}</section><section id="profile-content"><nav class="profile-tabs" aria-label="Profile sections">${tabs}</nav><div class="profile-panel"></div></section></main>`);
+    const section = document.querySelector("#profile-content");
+    const show = createProfileView(section, authorPath, apiPath);
+    activeProfile = { username, section, show };
+    show(view);
   } catch (error) {
+    if (!loading.isConnected) return;
     const missing = error.message === "not_found";
     setPage("Author - BlogCore", notice(missing ? "Author not found" : "Service unavailable", missing ? `No author matches the username "${username}".` : "We could not reach the blog service. Please try again later.", "/", "Search another author"));
   }
@@ -249,7 +344,10 @@ function renderRoute() {
   if (path === "/") renderHome();
   else if (path === "/about") renderAbout();
   else if (postMatch) renderPost(decodeURIComponent(postMatch[1]), decodeURIComponent(postMatch[2]));
-  else if (authorMatch) renderAuthor(decodeURIComponent(authorMatch[1]));
+  else if (authorMatch) {
+    const view = new URLSearchParams(window.location.search).get("view") === "certificates" ? "certificates" : "posts";
+    renderAuthor(decodeURIComponent(authorMatch[1]), view);
+  }
   else setPage("Page not found - BlogCore", notice("Page not found", "The page you're looking for doesn't exist or has been moved."));
 }
 
